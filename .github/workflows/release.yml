@@ -24,7 +24,7 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: ./build.sh
       - name: Checksums
-        run: sha256sum dist/* > dist/SHA256SUMS
+        run: cd dist && sha256sum agentrouter-usagefix-linux-amd64.so > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
           files: |
