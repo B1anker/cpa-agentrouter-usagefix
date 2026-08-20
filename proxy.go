@@ -29,14 +29,15 @@ type proxyStats struct {
 }
 
 type pluginRuntime struct {
-	mu        sync.RWMutex
-	config    pluginConfig
-	server    *http.Server
-	listener  net.Listener
-	startedAt time.Time
-	lastError string
-	stats     proxyStats
-	transport *http.Transport
+	mu                   sync.RWMutex
+	config               pluginConfig
+	server               *http.Server
+	listener             net.Listener
+	startedAt            time.Time
+	lastError            string
+	stats                proxyStats
+	transport            *http.Transport
+	onboardingHTTPClient *http.Client
 }
 
 func newPluginRuntime() *pluginRuntime {
@@ -46,7 +47,13 @@ func newPluginRuntime() *pluginRuntime {
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ResponseHeaderTimeout = 60 * time.Second
 	transport.ForceAttemptHTTP2 = true
-	return &pluginRuntime{transport: transport}
+	return &pluginRuntime{
+		transport: transport,
+		onboardingHTTPClient: &http.Client{
+			Transport: transport,
+			Timeout:   upstreamRequestTimeout,
+		},
+	}
 }
 
 func (runtime *pluginRuntime) applyConfig(cfg pluginConfig) error {

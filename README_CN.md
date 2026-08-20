@@ -39,10 +39,27 @@ plugins:
 
 重启 CLIProxyAPI 即可。插件会在注册完成前绑定端口，避免 CPA 已开始处理请求但 sidecar 尚未就绪。
 
+## 插件内一键接入
+
+在 CPA 管理中心打开侧边栏的 **AgentRouter 接入**：
+
+1. 选择 Claude / Anthropic 或 OpenAI 兼容协议，填写 AgentRouter 上游地址和 API Key。
+2. 点击“获取模型”，勾选需要接入 CPA 的模型。
+3. 点击“测试并写入 CPA”。插件会发送一次最多输出 1 Token 的最小测试请求。
+4. 测试通过后，Claude 协议会移除地址末尾的 `/v1`、同步插件上游并写入 `claude-api-key`；OpenAI 兼容协议会自动补齐 `/v1` 并写入 `openai-compatibility`。
+
+Claude 流量会经过 sidecar 修复 usage；OpenAI 流量直接连接规范化后的上游地址，不经过 Claude 专用的 SSE 改写逻辑。
+
+页面通过 CPA 官方 Management API 持久化配置并触发热加载，不会直接修改配置文件。已有 Claude 提供商会被保留；相同 API Key 和 sidecar 地址的条目会更新而不是重复添加。
+
+如果管理中心没有记住登录密码，插件页会要求再次输入 CPA 管理密钥。上游 API Key 不会保存在插件内，也不会写入浏览器存储；最终只由 CPA 保存到正常配置中。
+
 ## 状态接口
 
 ```text
 GET /v0/management/plugins/agentrouter-usagefix/status
+POST /v0/management/plugins/agentrouter-usagefix/discover-models
+POST /v0/management/plugins/agentrouter-usagefix/test-upstream
 GET /v0/resource/plugins/agentrouter-usagefix/status
 GET http://127.0.0.1:8328/_agentrouter_usagefix/healthz
 ```

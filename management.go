@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"html"
 	"net/http"
 	"strings"
 	"time"
@@ -60,15 +60,27 @@ type runtimeStatus struct {
 
 func managementRegistration() managementRegistrationResponse {
 	return managementRegistrationResponse{
-		Routes: []managementRoute{{
-			Method:      http.MethodGet,
-			Path:        managementRoutePrefix + "/status",
-			Description: "Return the embedded AgentRouter SSE sidecar status and rewrite counters.",
-		}},
+		Routes: []managementRoute{
+			{
+				Method:      http.MethodGet,
+				Path:        managementRoutePrefix + "/status",
+				Description: "Return the embedded AgentRouter SSE sidecar status and rewrite counters.",
+			},
+			{
+				Method:      http.MethodPost,
+				Path:        managementRoutePrefix + "/discover-models",
+				Description: "Discover models from an Anthropic-compatible upstream.",
+			},
+			{
+				Method:      http.MethodPost,
+				Path:        managementRoutePrefix + "/test-upstream",
+				Description: "Run a minimal Anthropic Messages API connectivity test.",
+			},
+		},
 		Resources: []resourceRoute{{
 			Path:        "/status",
-			Menu:        "AgentRouter Usage Fix",
-			Description: "View the embedded SSE sidecar health and rewrite counters.",
+			Menu:        "AgentRouter 接入",
+			Description: "发现模型、测试上游并接入 Claude 提供商。",
 		}},
 	}
 }
@@ -86,8 +98,13 @@ func (runtime *pluginRuntime) handleManagement(raw []byte) ([]byte, error) {
 		if strings.Contains(path, "/v0/resource/") {
 			return okEnvelope(managementResponse{
 				StatusCode: http.StatusOK,
-				Headers:    http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
-				Body:       []byte(statusPage(status)),
+				Headers: http.Header{
+					"Content-Type":           []string{"text/html; charset=utf-8"},
+					"Cache-Control":          []string{"no-store"},
+					"Referrer-Policy":        []string{"no-referrer"},
+					"X-Content-Type-Options": []string{"nosniff"},
+				},
+				Body: []byte(statusPage(status)),
 			})
 		}
 		body, errMarshal := json.MarshalIndent(status, "", "  ")
@@ -100,12 +117,51 @@ func (runtime *pluginRuntime) handleManagement(raw []byte) ([]byte, error) {
 			Body:       body,
 		})
 	}
+	if method == http.MethodPost && strings.HasSuffix(path, "/discover-models") {
+		ctx, cancel := context.WithTimeout(context.Background(), upstreamRequestTimeout)
+		defer cancel()
+		result, errDiscover := runtime.discoverModels(ctx, request.Body)
+		if errDiscover != nil {
+			return jsonManagementResponse(http.StatusBadGateway, map[string]any{
+				"error":   "model_discovery_failed",
+				"message": errDiscover.Error(),
+			})
+		}
+		return jsonManagementResponse(http.StatusOK, result)
+	}
+	if method == http.MethodPost && strings.HasSuffix(path, "/test-upstream") {
+		ctx, cancel := context.WithTimeout(context.Background(), upstreamRequestTimeout)
+		defer cancel()
+		result, errTest := runtime.testUpstream(ctx, request.Body)
+		if errTest != nil {
+			return jsonManagementResponse(http.StatusBadGateway, map[string]any{
+				"error":   "upstream_test_failed",
+				"message": errTest.Error(),
+			})
+		}
+		return jsonManagementResponse(http.StatusOK, result)
+	}
 
 	body, _ := json.Marshal(map[string]any{"error": "not_found", "path": request.Path})
 	return okEnvelope(managementResponse{
 		StatusCode: http.StatusNotFound,
 		Headers:    http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
 		Body:       body,
+	})
+}
+
+func jsonManagementResponse(statusCode int, value any) ([]byte, error) {
+	body, errMarshal := json.Marshal(value)
+	if errMarshal != nil {
+		return nil, errMarshal
+	}
+	return okEnvelope(managementResponse{
+		StatusCode: statusCode,
+		Headers: http.Header{
+			"Content-Type":  []string{"application/json; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
+		},
+		Body: body,
 	})
 }
 
@@ -138,9 +194,4 @@ func (runtime *pluginRuntime) status() runtimeStatus {
 		status.StartedAt = startedAt.Format(time.RFC3339)
 	}
 	return status
-}
-
-func statusPage(status runtimeStatus) string {
-	encoded, _ := json.MarshalIndent(status, "", "  ")
-	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentRouter Usage Fix</title><style>body{font:15px/1.5 system-ui;max-width:900px;margin:40px auto;padding:0 20px}pre{padding:18px;border-radius:12px;background:#111;color:#eee;overflow:auto}h1{margin-bottom:4px}.muted{color:#667085}</style></head><body><h1>AgentRouter Usage Fix</h1><p class="muted">Embedded CPA SSE sidecar status</p><pre>` + html.EscapeString(string(encoded)) + `</pre></body></html>`
 }

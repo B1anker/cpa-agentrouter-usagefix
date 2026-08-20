@@ -189,8 +189,8 @@ func pluginRegistration() registration {
 			Author:           "B1anker",
 			GitHubRepository: "https://github.com/B1anker/cpa-agentrouter-usagefix",
 			ConfigFields: []configField{
-				{Name: "listen", Type: "string", Description: "Loopback listen address for the embedded sidecar."},
-				{Name: "upstream_url", Type: "string", Description: "AgentRouter upstream root URL."},
+				{Name: "listen", Type: "string", Description: "CPA Claude provider base URL source. Default: 127.0.0.1:8328."},
+				{Name: "upstream_url", Type: "string", Description: "AgentRouter upstream root URL. It can also be configured from the plugin setup page."},
 			},
 		},
 		Capabilities: registrationCapabilities{ManagementAPI: true},

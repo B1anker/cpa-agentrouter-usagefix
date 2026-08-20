@@ -43,12 +43,29 @@ plugins:
 
 Restart CLIProxyAPI. The plugin binds the loopback port before registration completes, so the listener is ready when CPA starts serving requests.
 
+## One-page provider setup
+
+Open **AgentRouter Setup** from the CPA Management Center sidebar:
+
+1. Select Claude/Anthropic or OpenAI-compatible protocol, then enter the AgentRouter upstream URL and API key.
+2. Select **Discover models**, then choose the models to add to CPA.
+3. Select **Test and save to CPA**. The test sends one request with a maximum output of 1 token.
+4. After the test succeeds, Claude removes a trailing `/v1`, updates the plugin upstream, and writes `claude-api-key`; OpenAI compatibility adds `/v1` when needed and writes `openai-compatibility` directly.
+
+Claude traffic uses the usage-fix sidecar. OpenAI traffic connects directly to the normalized upstream and is not processed by the Claude-specific SSE rewriter.
+
+The page persists changes through CPA's official Management API and hot reloads them. Existing Claude providers are preserved; an entry with the same API key and sidecar URL is updated instead of duplicated.
+
+If the Management Center did not remember the login password, the plugin page asks for the CPA management key again. The upstream API key is not stored by the plugin or in browser storage; it is only persisted by CPA through its normal provider configuration.
+
 ## Status
 
 The plugin exposes:
 
 ```text
 GET /v0/management/plugins/agentrouter-usagefix/status
+POST /v0/management/plugins/agentrouter-usagefix/discover-models
+POST /v0/management/plugins/agentrouter-usagefix/test-upstream
 GET /v0/resource/plugins/agentrouter-usagefix/status
 GET http://127.0.0.1:8328/_agentrouter_usagefix/healthz
 ```
