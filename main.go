@@ -191,6 +191,10 @@ func pluginRegistration() registration {
 			ConfigFields: []configField{
 				{Name: "listen", Type: "string", Description: "CPA Claude provider base URL source. Default: 127.0.0.1:8328."},
 				{Name: "upstream_url", Type: "string", Description: "AgentRouter upstream root URL. It can also be configured from the plugin setup page."},
+				{Name: "response_header_timeout_seconds", Type: "integer", Description: "Maximum response-header wait per upstream attempt. Default: 75."},
+				{Name: "first_byte_timeout_seconds", Type: "integer", Description: "Total retry budget before the first downstream response. Default: 110."},
+				{Name: "bootstrap_retries", Type: "integer", Description: "Maximum retries before a downstream response begins. Default: 1."},
+				{Name: "retry_backoff_ms", Type: "integer", Description: "Base retry backoff in milliseconds. Default: 750."},
 			},
 		},
 		Capabilities: registrationCapabilities{ManagementAPI: true},

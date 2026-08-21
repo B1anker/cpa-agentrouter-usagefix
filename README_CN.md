@@ -35,6 +35,10 @@ plugins:
       enabled: true
       listen: "127.0.0.1:8328"
       upstream_url: "https://agentrouter.org"
+      response_header_timeout_seconds: 75
+      first_byte_timeout_seconds: 110
+      bootstrap_retries: 1
+      retry_backoff_ms: 750
 ```
 
 重启 CLIProxyAPI 即可。插件会在注册完成前绑定端口，避免 CPA 已开始处理请求但 sidecar 尚未就绪。
@@ -64,11 +68,15 @@ GET /v0/resource/plugins/agentrouter-usagefix/status
 GET http://127.0.0.1:8328/_agentrouter_usagefix/healthz
 ```
 
-状态包含请求数、当前流数量、已修正 SSE 行数、解析失败数和上游错误数，不包含 API Key 或请求正文。
+状态包含请求数、重试次数、已删除 thinking block 数、上游状态诊断、当前流数量、已修正 SSE 行数和解析失败数；不包含 API Key、请求正文或上游错误正文。
 
 ## 安全策略
 
 - 强制监听回环地址，拒绝 `0.0.0.0`。
+- 最多缓冲 64 MiB 请求体，确保首包重试时能逐字节重放。
+- 下游响应开始前，对传输失败和 HTTP 429/500/502/503/504 在统一首包预算内重试，并尽可能遵守 `Retry-After`。
+- 转发 `/v1/messages` 前删除历史 `thinking` 和 `redacted_thinking` block，避免跨 AgentRouter 路由重放无效签名。
+- 日志记录上游状态、request/trace ID 和限长脱敏错误摘要，便于诊断。
 - 删除 Token 字段全部为 0 的顶层 usage。
 - 把 `message_start.message.usage` 中的输入/缓存 Token 合并到最终非零的 `message_delta.usage`。
 - 保留嵌套 usage 和任何非零 usage 数值。

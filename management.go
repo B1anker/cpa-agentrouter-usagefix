@@ -42,20 +42,28 @@ type managementResponse struct {
 }
 
 type runtimeStatus struct {
-	Plugin         string `json:"plugin"`
-	Version        string `json:"version"`
-	Active         bool   `json:"active"`
-	Listen         string `json:"listen,omitempty"`
-	Upstream       string `json:"upstream,omitempty"`
-	StartedAt      string `json:"started_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
-	Requests       uint64 `json:"requests"`
-	UpstreamErrors uint64 `json:"upstream_errors"`
-	SSEResponses   uint64 `json:"sse_responses"`
-	SSELines       uint64 `json:"sse_lines"`
-	RewrittenLines uint64 `json:"rewritten_lines"`
-	ParseFailures  uint64 `json:"parse_failures"`
-	ActiveStreams  int64  `json:"active_streams"`
+	Plugin                 string `json:"plugin"`
+	Version                string `json:"version"`
+	Active                 bool   `json:"active"`
+	Listen                 string `json:"listen,omitempty"`
+	Upstream               string `json:"upstream,omitempty"`
+	StartedAt              string `json:"started_at,omitempty"`
+	LastError              string `json:"last_error,omitempty"`
+	BootstrapRetries       int    `json:"bootstrap_retries"`
+	RetryAttempts          uint64 `json:"retry_attempts"`
+	UpstreamStatusErrors   uint64 `json:"upstream_status_errors"`
+	ThinkingBlocksStripped uint64 `json:"thinking_blocks_stripped"`
+	LastUpstreamErrorAt    string `json:"last_upstream_error_at,omitempty"`
+	LastUpstreamStatus     int    `json:"last_upstream_status,omitempty"`
+	LastUpstreamRequestID  string `json:"last_upstream_request_id,omitempty"`
+	LastUpstreamTraceID    string `json:"last_upstream_trace_id,omitempty"`
+	Requests               uint64 `json:"requests"`
+	UpstreamErrors         uint64 `json:"upstream_errors"`
+	SSEResponses           uint64 `json:"sse_responses"`
+	SSELines               uint64 `json:"sse_lines"`
+	RewrittenLines         uint64 `json:"rewritten_lines"`
+	ParseFailures          uint64 `json:"parse_failures"`
+	ActiveStreams          int64  `json:"active_streams"`
 }
 
 func managementRegistration() managementRegistrationResponse {
@@ -171,27 +179,41 @@ func (runtime *pluginRuntime) status() runtimeStatus {
 	active := runtime.server != nil
 	startedAt := runtime.startedAt
 	lastError := runtime.lastError
+	lastUpstreamErrorAt := runtime.lastUpstreamErrorAt
+	lastUpstreamStatus := runtime.lastUpstreamStatus
+	lastUpstreamRequest := runtime.lastUpstreamRequest
+	lastUpstreamTrace := runtime.lastUpstreamTrace
 	runtime.mu.RUnlock()
 
 	status := runtimeStatus{
-		Plugin:         pluginName,
-		Version:        version,
-		Active:         active,
-		Listen:         cfg.Listen,
-		LastError:      lastError,
-		Requests:       runtime.stats.requests.Load(),
-		UpstreamErrors: runtime.stats.upstreamErrors.Load(),
-		SSEResponses:   runtime.stats.sseResponses.Load(),
-		SSELines:       runtime.stats.sseLines.Load(),
-		RewrittenLines: runtime.stats.rewrittenLines.Load(),
-		ParseFailures:  runtime.stats.parseFailures.Load(),
-		ActiveStreams:  runtime.stats.activeStreams.Load(),
+		Plugin:                 pluginName,
+		Version:                version,
+		Active:                 active,
+		Listen:                 cfg.Listen,
+		LastError:              lastError,
+		BootstrapRetries:       configWithDefaults(cfg).BootstrapRetries,
+		RetryAttempts:          runtime.stats.retryAttempts.Load(),
+		UpstreamStatusErrors:   runtime.stats.upstreamStatusErrors.Load(),
+		ThinkingBlocksStripped: runtime.stats.thinkingBlocksStripped.Load(),
+		LastUpstreamStatus:     lastUpstreamStatus,
+		LastUpstreamRequestID:  lastUpstreamRequest,
+		LastUpstreamTraceID:    lastUpstreamTrace,
+		Requests:               runtime.stats.requests.Load(),
+		UpstreamErrors:         runtime.stats.upstreamErrors.Load(),
+		SSEResponses:           runtime.stats.sseResponses.Load(),
+		SSELines:               runtime.stats.sseLines.Load(),
+		RewrittenLines:         runtime.stats.rewrittenLines.Load(),
+		ParseFailures:          runtime.stats.parseFailures.Load(),
+		ActiveStreams:          runtime.stats.activeStreams.Load(),
 	}
 	if cfg.Upstream != nil {
 		status.Upstream = cfg.Upstream.Redacted()
 	}
 	if !startedAt.IsZero() {
 		status.StartedAt = startedAt.Format(time.RFC3339)
+	}
+	if !lastUpstreamErrorAt.IsZero() {
+		status.LastUpstreamErrorAt = lastUpstreamErrorAt.Format(time.RFC3339)
 	}
 	return status
 }

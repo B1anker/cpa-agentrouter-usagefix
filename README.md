@@ -39,6 +39,10 @@ plugins:
       enabled: true
       listen: "127.0.0.1:8328"
       upstream_url: "https://agentrouter.org"
+      response_header_timeout_seconds: 75
+      first_byte_timeout_seconds: 110
+      bootstrap_retries: 1
+      retry_backoff_ms: 750
 ```
 
 Restart CLIProxyAPI. The plugin binds the loopback port before registration completes, so the listener is ready when CPA starts serving requests.
@@ -70,11 +74,15 @@ GET /v0/resource/plugins/agentrouter-usagefix/status
 GET http://127.0.0.1:8328/_agentrouter_usagefix/healthz
 ```
 
-The status includes request counts, active streams, rewritten SSE lines, parse failures, and upstream errors. It never includes API keys or request bodies.
+The status includes request counts, retry attempts, stripped thinking blocks, upstream status diagnostics, active streams, rewritten SSE lines, and parse failures. It never includes API keys, request bodies, or upstream error bodies.
 
 ## Safety behavior
 
 - The listener must use a loopback address.
+- Request bodies are buffered up to 64 MiB so bootstrap retries can replay the exact payload.
+- Before a downstream response starts, transport failures and HTTP 429/500/502/503/504 responses are retried within one total first-byte budget. `Retry-After` is honored when possible.
+- Historical `thinking` and `redacted_thinking` blocks are removed from `/v1/messages` because their signatures are not portable across AgentRouter routes.
+- Upstream error status, request/trace IDs, and a bounded redacted body excerpt are logged for diagnostics.
 - All-zero top-level token usage objects are removed.
 - Input/cache usage from `message_start.message.usage` is merged into the final non-zero `message_delta.usage`.
 - Nested and non-zero usage values are preserved.

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,13 +21,16 @@ import (
 const healthPath = "/_agentrouter_usagefix/healthz"
 
 type proxyStats struct {
-	requests       atomic.Uint64
-	upstreamErrors atomic.Uint64
-	sseResponses   atomic.Uint64
-	sseLines       atomic.Uint64
-	rewrittenLines atomic.Uint64
-	parseFailures  atomic.Uint64
-	activeStreams  atomic.Int64
+	requests               atomic.Uint64
+	upstreamErrors         atomic.Uint64
+	retryAttempts          atomic.Uint64
+	upstreamStatusErrors   atomic.Uint64
+	thinkingBlocksStripped atomic.Uint64
+	sseResponses           atomic.Uint64
+	sseLines               atomic.Uint64
+	rewrittenLines         atomic.Uint64
+	parseFailures          atomic.Uint64
+	activeStreams          atomic.Int64
 }
 
 type pluginRuntime struct {
@@ -35,9 +40,16 @@ type pluginRuntime struct {
 	listener             net.Listener
 	startedAt            time.Time
 	lastError            string
+	lastUpstreamErrorAt  time.Time
+	lastUpstreamStatus   int
+	lastUpstreamRequest  string
+	lastUpstreamTrace    string
 	stats                proxyStats
-	transport            *http.Transport
+	transport            http.RoundTripper
 	onboardingHTTPClient *http.Client
+	sleep                func(context.Context, time.Duration) error
+	jitter               func(time.Duration) time.Duration
+	now                  func() time.Time
 }
 
 func newPluginRuntime() *pluginRuntime {
@@ -45,7 +57,7 @@ func newPluginRuntime() *pluginRuntime {
 	transport.MaxIdleConns = 100
 	transport.MaxIdleConnsPerHost = 20
 	transport.IdleConnTimeout = 90 * time.Second
-	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.ResponseHeaderTimeout = 0
 	transport.ForceAttemptHTTP2 = true
 	return &pluginRuntime{
 		transport: transport,
@@ -53,6 +65,14 @@ func newPluginRuntime() *pluginRuntime {
 			Transport: transport,
 			Timeout:   upstreamRequestTimeout,
 		},
+		sleep: waitForRetry,
+		jitter: func(delay time.Duration) time.Duration {
+			if delay <= 0 {
+				return 0
+			}
+			return delay + time.Duration(rand.Int64N(int64(delay/4)+1))
+		},
+		now: time.Now,
 	}
 }
 
@@ -145,19 +165,87 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 		http.Error(writer, "sidecar is not configured", http.StatusServiceUnavailable)
 		return
 	}
+	cfg = configWithDefaults(cfg)
+	body, errReadBody := readReplayableRequestBody(request)
+	if errReadBody != nil {
+		if errors.Is(errReadBody, errRequestBodyTooLarge) {
+			http.Error(writer, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(writer, "failed to read request body", http.StatusBadRequest)
+		return
+	}
+	if request.Method == http.MethodPost && request.URL.Path == "/v1/messages" {
+		var stripped uint64
+		body, stripped = stripHistoricalThinking(body)
+		if stripped > 0 {
+			runtime.stats.thinkingBlocksStripped.Add(stripped)
+			slog.Info("agentrouter-usagefix: stripped non-portable thinking history", "path", request.URL.Path, "thinking_blocks_stripped", stripped)
+		}
+	}
 
 	target := resolveUpstreamURL(cfg.Upstream, request.URL)
-	outbound := request.Clone(request.Context())
-	outbound.URL = target
-	outbound.RequestURI = ""
-	outbound.Host = target.Host
-	removeHopByHopHeaders(outbound.Header)
-	outbound.Header.Set("Accept-Encoding", "identity")
+	startedAt := runtime.now()
+	deadline := startedAt.Add(cfg.FirstByteTimeout)
+	maxAttempts := cfg.BootstrapRetries + 1
+	var response *http.Response
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		remaining := deadline.Sub(runtime.now())
+		if remaining <= 0 {
+			slog.Warn("agentrouter-usagefix: first-byte budget exhausted", "method", request.Method, "path", request.URL.Path, "attempt", attempt, "max_attempts", maxAttempts, "elapsed", runtime.now().Sub(startedAt))
+			http.Error(writer, "upstream request failed", http.StatusBadGateway)
+			return
+		}
+		attemptTimeout := minDuration(cfg.ResponseHeaderTimeout, remaining)
+		outbound := newReplayableOutbound(request, target, body)
+		var errRoundTrip error
+		var attemptTimedOut bool
+		response, errRoundTrip, attemptTimedOut = runtime.roundTripAttempt(outbound, attemptTimeout)
+		if errRoundTrip != nil {
+			runtime.recordTransportError()
+			clientCanceled := request.Context().Err() != nil
+			retryable := !clientCanceled && (attemptTimedOut || isRetryableTransportError(errRoundTrip))
+			delay, willRetry := runtime.retryDelay(cfg, nil, attempt, maxAttempts, deadline, retryable)
+			slog.Warn("agentrouter-usagefix: upstream request failed",
+				"method", request.Method, "path", request.URL.Path, "attempt", attempt, "max_attempts", maxAttempts,
+				"elapsed", runtime.now().Sub(startedAt), "retryable", retryable, "retry_delay", delay, "error", errRoundTrip)
+			if clientCanceled {
+				return
+			}
+			if !willRetry || runtime.sleep(request.Context(), delay) != nil {
+				http.Error(writer, "upstream request failed", http.StatusBadGateway)
+				return
+			}
+			runtime.stats.retryAttempts.Add(1)
+			continue
+		}
 
-	response, errRoundTrip := runtime.transport.RoundTrip(outbound)
-	if errRoundTrip != nil {
-		runtime.stats.upstreamErrors.Add(1)
-		slog.Warn("agentrouter-usagefix: upstream request failed", "method", request.Method, "path", request.URL.Path, "error", errRoundTrip)
+		if response.StatusCode >= http.StatusBadRequest {
+			runtime.stats.upstreamStatusErrors.Add(1)
+			diagnostic := inspectUpstreamError(response)
+			response.Body = diagnostic.ResponseBody
+			runtime.recordUpstreamStatus(diagnostic)
+			retryable := isRetryableStatus(response.StatusCode)
+			delay, willRetry := runtime.retryDelay(cfg, response.Header, attempt, maxAttempts, deadline, retryable)
+			slog.Warn("agentrouter-usagefix: upstream returned error",
+				"method", request.Method, "path", request.URL.Path, "attempt", attempt, "max_attempts", maxAttempts,
+				"elapsed", runtime.now().Sub(startedAt), "status", diagnostic.Status, "retryable", retryable,
+				"retry_delay", delay, "retry_after", diagnostic.RetryAfter, "request_id", diagnostic.RequestID,
+				"trace_id", diagnostic.TraceID, "cf_ray", diagnostic.CFRay, "content_type", diagnostic.ContentType,
+				"body_excerpt", diagnostic.BodyExcerpt)
+			if willRetry {
+				_ = response.Body.Close()
+				if runtime.sleep(request.Context(), delay) != nil {
+					return
+				}
+				runtime.stats.retryAttempts.Add(1)
+				response = nil
+				continue
+			}
+		}
+		break
+	}
+	if response == nil {
 		http.Error(writer, "upstream request failed", http.StatusBadGateway)
 		return
 	}
@@ -193,6 +281,176 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 	if errRewrite := runtime.rewriteSSE(writer, response.Body); errRewrite != nil && !errors.Is(errRewrite, context.Canceled) {
 		slog.Debug("agentrouter-usagefix: SSE stream ended", "error", errRewrite)
 	}
+}
+
+var errRequestBodyTooLarge = errors.New("request body exceeds limit")
+
+func readReplayableRequestBody(request *http.Request) ([]byte, error) {
+	if request.Body == nil {
+		return nil, nil
+	}
+	if request.ContentLength > maxRequestBodyBytes {
+		return nil, errRequestBodyTooLarge
+	}
+	body, errRead := io.ReadAll(io.LimitReader(request.Body, maxRequestBodyBytes+1))
+	if errRead != nil {
+		return nil, errRead
+	}
+	if int64(len(body)) > maxRequestBodyBytes {
+		return nil, errRequestBodyTooLarge
+	}
+	return body, nil
+}
+
+func newReplayableOutbound(request *http.Request, target *url.URL, body []byte) *http.Request {
+	outbound := request.Clone(request.Context())
+	outbound.URL = target
+	outbound.RequestURI = ""
+	outbound.Host = target.Host
+	outbound.Body = http.NoBody
+	outbound.GetBody = func() (io.ReadCloser, error) {
+		return http.NoBody, nil
+	}
+	outbound.ContentLength = int64(len(body))
+	if len(body) > 0 {
+		outbound.Body = io.NopCloser(bytes.NewReader(body))
+		outbound.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(body)), nil
+		}
+	}
+	removeHopByHopHeaders(outbound.Header)
+	outbound.Header.Set("Accept-Encoding", "identity")
+	return outbound
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (body *cancelOnCloseBody) Close() error {
+	errClose := body.ReadCloser.Close()
+	body.once.Do(body.cancel)
+	return errClose
+}
+
+func (runtime *pluginRuntime) roundTripAttempt(request *http.Request, timeout time.Duration) (*http.Response, error, bool) {
+	attemptContext, cancel := context.WithCancel(request.Context())
+	outbound := request.Clone(attemptContext)
+	var timedOut atomic.Bool
+	timerDone := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		cancel()
+		close(timerDone)
+	})
+	response, errRoundTrip := runtime.transport.RoundTrip(outbound)
+	if !timer.Stop() {
+		<-timerDone
+	}
+	if errRoundTrip != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		cancel()
+		return nil, errRoundTrip, timedOut.Load()
+	}
+	if response.Body == nil {
+		response.Body = io.NopCloser(strings.NewReader(""))
+	}
+	response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel}
+	return response, nil, false
+}
+
+func (runtime *pluginRuntime) retryDelay(cfg pluginConfig, headers http.Header, attempt, maxAttempts int, deadline time.Time, retryable bool) (time.Duration, bool) {
+	if !retryable || attempt >= maxAttempts || runtime.now().After(deadline) {
+		return 0, false
+	}
+	delay := cfg.RetryBackoff
+	if attempt > 1 {
+		delay *= time.Duration(1 << (attempt - 1))
+	}
+	if headers != nil {
+		if retryAfter, ok := parseRetryAfter(headers.Get("Retry-After"), runtime.now()); ok {
+			delay = retryAfter
+		} else {
+			delay = runtime.jitter(delay)
+		}
+	} else {
+		delay = runtime.jitter(delay)
+	}
+	if delay >= deadline.Sub(runtime.now()) {
+		return delay, false
+	}
+	return delay, true
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusInternalServerError ||
+		status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+}
+
+func isRetryableTransportError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "connection reset") || strings.Contains(message, "timeout awaiting response headers")
+}
+
+func minDuration(left, right time.Duration) time.Duration {
+	if left < right {
+		return left
+	}
+	return right
+}
+
+func configWithDefaults(cfg pluginConfig) pluginConfig {
+	if cfg.ResponseHeaderTimeout <= 0 {
+		cfg.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	if cfg.FirstByteTimeout <= 0 {
+		cfg.FirstByteTimeout = defaultFirstByteTimeout
+	}
+	if cfg.RetryBackoff < 0 {
+		cfg.RetryBackoff = defaultRetryBackoff
+	}
+	return cfg
+}
+
+func (runtime *pluginRuntime) recordTransportError() {
+	runtime.stats.upstreamErrors.Add(1)
+	runtime.mu.Lock()
+	runtime.lastUpstreamErrorAt = runtime.now().UTC()
+	runtime.lastUpstreamStatus = 0
+	runtime.lastUpstreamRequest = ""
+	runtime.lastUpstreamTrace = ""
+	runtime.mu.Unlock()
+}
+
+func (runtime *pluginRuntime) recordUpstreamStatus(diagnostic upstreamDiagnostic) {
+	runtime.mu.Lock()
+	runtime.lastUpstreamErrorAt = runtime.now().UTC()
+	runtime.lastUpstreamStatus = diagnostic.Status
+	runtime.lastUpstreamRequest = diagnostic.RequestID
+	runtime.lastUpstreamTrace = diagnostic.TraceID
+	runtime.mu.Unlock()
 }
 
 func (runtime *pluginRuntime) rewriteSSE(writer http.ResponseWriter, source io.Reader) error {

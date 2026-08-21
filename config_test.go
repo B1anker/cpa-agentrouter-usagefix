@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func lifecyclePayload(t *testing.T, yamlText string) []byte {
@@ -26,6 +27,32 @@ func TestParseLifecycleConfigDefaults(t *testing.T) {
 	}
 	if !cfg.Enabled || cfg.Listen != defaultListenURL || cfg.Upstream.String() != defaultUpstream {
 		t.Fatalf("unexpected config: %#v", cfg)
+	}
+	if cfg.ResponseHeaderTimeout != 75*time.Second || cfg.FirstByteTimeout != 110*time.Second || cfg.BootstrapRetries != 1 || cfg.RetryBackoff != 750*time.Millisecond {
+		t.Fatalf("unexpected retry defaults: %#v", cfg)
+	}
+}
+
+func TestParseLifecycleConfigAcceptsRetrySettings(t *testing.T) {
+	cfg, errParse := parseLifecycleConfig(lifecyclePayload(t, "response_header_timeout_seconds: 80\nfirst_byte_timeout_seconds: 120\nbootstrap_retries: 2\nretry_backoff_ms: 500\n"))
+	if errParse != nil {
+		t.Fatal(errParse)
+	}
+	if cfg.ResponseHeaderTimeout != 80*time.Second || cfg.FirstByteTimeout != 120*time.Second || cfg.BootstrapRetries != 2 || cfg.RetryBackoff != 500*time.Millisecond {
+		t.Fatalf("unexpected config: %#v", cfg)
+	}
+}
+
+func TestParseLifecycleConfigRejectsInvalidRetrySettings(t *testing.T) {
+	for _, yamlText := range []string{
+		"response_header_timeout_seconds: 0\n",
+		"response_header_timeout_seconds: 80\nfirst_byte_timeout_seconds: 79\n",
+		"bootstrap_retries: 4\n",
+		"retry_backoff_ms: -1\n",
+	} {
+		if _, errParse := parseLifecycleConfig(lifecyclePayload(t, yamlText)); errParse == nil {
+			t.Fatalf("expected error for %q", yamlText)
+		}
 	}
 }
 
