@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestInspectUpstreamErrorRedactsAndRestoresBody(t *testing.T) {
+func TestCaptureDiagnosticBodyRedactsAndPreservesBody(t *testing.T) {
 	body := `{"authorization":"Bearer top-secret","api_key":"sk-1234567890abcdef","message":"line one\nline two Bearer hidden"}`
 	response := &http.Response{
 		StatusCode: http.StatusTooManyRequests,
@@ -20,19 +20,30 @@ func TestInspectUpstreamErrorRedactsAndRestoresBody(t *testing.T) {
 		},
 		Body: io.NopCloser(strings.NewReader(body)),
 	}
-	diagnostic := inspectUpstreamError(response)
+	diagnostic := upstreamErrorHeaders(response)
 	if diagnostic.RequestID != "request-123" || diagnostic.TraceID != "trace-456" || diagnostic.RetryAfter != "2" || diagnostic.CFRay != "ray-789" {
 		t.Fatalf("diagnostic=%#v", diagnostic)
 	}
-	if strings.Contains(diagnostic.BodyExcerpt, "top-secret") || strings.Contains(diagnostic.BodyExcerpt, "sk-123") || strings.Contains(diagnostic.BodyExcerpt, "hidden") {
-		t.Fatalf("secret was logged: %s", diagnostic.BodyExcerpt)
-	}
-	if strings.ContainsAny(diagnostic.BodyExcerpt, "\r\n") {
-		t.Fatalf("control character was not flattened: %q", diagnostic.BodyExcerpt)
-	}
-	restored, errRead := io.ReadAll(diagnostic.ResponseBody)
+	forwarded, captured := captureDiagnosticBody(response.Body)
+	restored, errRead := io.ReadAll(forwarded)
 	if errRead != nil || string(restored) != body {
 		t.Fatalf("restored=%q err=%v", restored, errRead)
+	}
+	excerpt := redactDiagnostic(*captured)
+	if strings.Contains(excerpt, "top-secret") || strings.Contains(excerpt, "sk-123") || strings.Contains(excerpt, "hidden") {
+		t.Fatalf("secret was logged: %s", excerpt)
+	}
+	if strings.ContainsAny(excerpt, "\r\n") {
+		t.Fatalf("control character was not flattened: %q", excerpt)
+	}
+}
+
+func TestCaptureDiagnosticBodyLimitsMemory(t *testing.T) {
+	input := strings.Repeat("x", maxDiagnosticBodyBytes*3)
+	body, excerpt := captureDiagnosticBody(io.NopCloser(strings.NewReader(input)))
+	result, err := io.ReadAll(body)
+	if err != nil || string(result) != input || len(*excerpt) != maxDiagnosticBodyBytes {
+		t.Fatalf("result length=%d, excerpt length=%d, err=%v", len(result), len(*excerpt), err)
 	}
 }
 

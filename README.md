@@ -51,16 +51,30 @@ Restart CLIProxyAPI. The plugin binds the loopback port before registration comp
 
 Open **AgentRouter Setup** from the CPA Management Center sidebar:
 
-1. Select Claude/Anthropic or OpenAI-compatible protocol, then enter the AgentRouter upstream URL and API key.
-2. Select **Discover models**, then choose the models to add to CPA.
-3. Select **Test and save to CPA**. The test sends one request with a maximum output of 1 token.
-4. After the test succeeds, Claude removes a trailing `/v1`, updates the plugin upstream, and writes `claude-api-key`; OpenAI compatibility adds `/v1` when needed and writes `openai-compatibility` directly.
+Enter the AgentRouter upstream URL and API key, discover models, and select the models to add. The page shows the protocol inferred for each upstream model ID.
 
-Claude traffic uses the usage-fix sidecar. OpenAI traffic connects directly to the normalized upstream and is not processed by the Claude-specific SSE rewriter.
+| Models | Upstream protocol |
+| --- | --- |
+| GPT and DeepSeek | OpenAI Responses |
+| Gemini | Gemini GenerateContent |
+| Claude | Claude Messages through the local sidecar |
+| Other models | OpenAI Compatible / Chat Completions |
 
-The page persists changes through CPA's official Management API and hot reloads them. Existing Claude providers are preserved; an entry with the same API key and sidecar URL is updated instead of duplicated.
+The page tests each new model using its inferred protocol, then saves the batch through the CPA v8 Management API. New client IDs use `agent-router/<alias>`. Existing provider entries keep their current IDs. A conflicting ID prevents the batch from being saved. Refreshing the catalog replaces the prior discovery results and clears manually added entries.
 
 If the Management Center did not remember the login password, the plugin page asks for the CPA management key again. The upstream API key is not stored by the plugin or in browser storage; it is only persisted by CPA through its normal provider configuration.
+
+### Discover models and test connectivity from the provider editor
+
+An installed CPA v8 Management Center can delegate AgentRouter Codex model lookups to the plugin for providers without a dedicated proxy:
+
+```bash
+python3 scripts/patch-management-catalog.py /path/to/cliproxyapi/static/management.html
+```
+
+The script backs up the original page. Reload the Management Center after applying the adapter. Reapply it when a Management Center update replaces the HTML file.
+
+The AgentRouter Codex test sends a short HTTP request to `/v1/responses`. It uses the provider's explicit `User-Agent` and `originator` when configured, or uses Codex defaults if no client headers are available. The Claude setup test sends HTTP to `/v1/messages` and uses a Claude Code user agent when no Claude client user agent is available.
 
 ## Status
 
@@ -99,6 +113,8 @@ Requirements: Go, a C compiler, and CGO.
 go test ./...
 VERSION=v0.1.0 ./build.sh
 ```
+
+After editing the embedded page, run `npm --prefix ui ci` and `npm --prefix ui run build` to regenerate the assets before building the plugin.
 
 ## Rollback
 

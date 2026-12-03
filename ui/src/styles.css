@@ -1,0 +1,80 @@
+@import "tailwindcss" source(none);
+@source "./";
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+:root {
+  color-scheme: light dark;
+  --background: #f6f7f5;
+  --foreground: #1b2622;
+  --card: #ffffff;
+  --card-foreground: #1b2622;
+  --popover: #ffffff;
+  --popover-foreground: #1b2622;
+  --muted: #edf1ed;
+  --muted-foreground: #576760;
+  --primary: #16634e;
+  --primary-foreground: #ffffff;
+  --secondary: #e7f0ea;
+  --secondary-foreground: #1c503f;
+  --accent: #e7f0ea;
+  --accent-foreground: #1c503f;
+  --destructive: #ae2e24;
+  --border: #dfe5df;
+  --input: #d3ddd5;
+  --ring: #418671;
+  --radius: 0.75rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #111815;
+    --foreground: #e7eee8;
+    --card: #19221d;
+    --card-foreground: #e7eee8;
+    --popover: #202a24;
+    --popover-foreground: #e7eee8;
+    --muted: #222f27;
+    --muted-foreground: #a0b3a8;
+    --primary: #9bd8bc;
+    --primary-foreground: #143829;
+    --secondary: #253d32;
+    --secondary-foreground: #bde9d2;
+    --accent: #253d32;
+    --accent-foreground: #bde9d2;
+    --destructive: #ff9f93;
+    --border: #303e35;
+    --input: #3a4b41;
+    --ring: #70b393;
+  }
+}
+
+@theme inline {
+  --font-sans: "Inter", "Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 0.25rem);
+  --radius-md: calc(var(--radius) - 0.125rem);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 0.25rem);
+}
+
+@layer base {
+  * { @apply border-border; }
+  body { @apply min-h-dvh bg-background font-sans text-foreground antialiased; }
+}

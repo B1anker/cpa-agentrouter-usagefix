@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Rebuild and verify embedded UI assets
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+          git diff --exit-code -- ui/assets
+      - name: Test proxy and provider setup
+        run: |
+          go test -race ./...
+          go vet ./...
+          cd ui
+          npx playwright install --with-deps chromium
+          npm test
