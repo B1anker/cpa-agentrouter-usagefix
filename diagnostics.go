@@ -20,18 +20,16 @@ var (
 )
 
 type upstreamDiagnostic struct {
-	Status       int
-	RetryAfter   string
-	RequestID    string
-	TraceID      string
-	CFRay        string
-	ContentType  string
-	BodyExcerpt  string
-	ResponseBody io.ReadCloser
+	Status      int
+	RetryAfter  string
+	RequestID   string
+	TraceID     string
+	CFRay       string
+	ContentType string
 }
 
-func inspectUpstreamError(response *http.Response) upstreamDiagnostic {
-	diagnostic := upstreamDiagnostic{
+func upstreamErrorHeaders(response *http.Response) upstreamDiagnostic {
+	return upstreamDiagnostic{
 		Status:      response.StatusCode,
 		RetryAfter:  response.Header.Get("Retry-After"),
 		RequestID:   firstHeader(response.Header, "request-id", "x-request-id", "anthropic-request-id", "openai-request-id"),
@@ -39,18 +37,24 @@ func inspectUpstreamError(response *http.Response) upstreamDiagnostic {
 		CFRay:       response.Header.Get("CF-Ray"),
 		ContentType: response.Header.Get("Content-Type"),
 	}
-	prefix, _ := io.ReadAll(io.LimitReader(response.Body, maxDiagnosticBodyBytes))
-	diagnostic.BodyExcerpt = redactDiagnostic(prefix)
-	diagnostic.ResponseBody = &combinedReadCloser{
-		Reader: io.MultiReader(bytes.NewReader(prefix), response.Body),
-		Closer: response.Body,
-	}
-	return diagnostic
 }
 
-type combinedReadCloser struct {
+type diagnosticReadCloser struct {
 	io.Reader
 	io.Closer
+}
+
+type diagnosticExcerpt []byte
+
+func (excerpt *diagnosticExcerpt) Write(data []byte) (int, error) {
+	remaining := maxDiagnosticBodyBytes - len(*excerpt)
+	*excerpt = append(*excerpt, data[:min(remaining, len(data))]...)
+	return len(data), nil
+}
+
+func captureDiagnosticBody(body io.ReadCloser) (io.ReadCloser, *diagnosticExcerpt) {
+	excerpt := new(diagnosticExcerpt)
+	return &diagnosticReadCloser{Reader: io.TeeReader(body, excerpt), Closer: body}, excerpt
 }
 
 func firstHeader(headers http.Header, names ...string) string {

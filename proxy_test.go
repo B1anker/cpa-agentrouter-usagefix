@@ -197,6 +197,63 @@ func TestProxyHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestProxyRetriesWithoutReadingSlowErrorBody(t *testing.T) {
+	var calls atomic.Int32
+	runtime := configuredTestRuntime(mustURL(t, "http://upstream.invalid"))
+	runtime.sleep = func(context.Context, time.Duration) error { return nil }
+	runtime.transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: unreadErrorBody{t}}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	recorder := httptest.NewRecorder()
+	runtime.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "http://sidecar/test", nil))
+	if calls.Load() != 2 || recorder.Code != http.StatusOK || recorder.Body.String() != "ok" {
+		t.Fatalf("calls=%d code=%d body=%q", calls.Load(), recorder.Code, recorder.Body.String())
+	}
+}
+
+type unreadErrorBody struct{ t *testing.T }
+
+func (body unreadErrorBody) Read([]byte) (int, error) {
+	body.t.Error("retryable upstream error was read before retry")
+	return 0, io.EOF
+}
+
+func (unreadErrorBody) Close() error { return nil }
+
+func TestProxyFlushesFinalErrorHeadersBeforeSlowBody(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("X-Request-Id", "slow-error")
+		writer.WriteHeader(http.StatusBadRequest)
+		writer.(http.Flusher).Flush()
+		select {
+		case <-release:
+			_, _ = io.WriteString(writer, "late body")
+		case <-request.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	runtime := configuredTestRuntime(mustURL(t, upstream.URL))
+	sidecar := httptest.NewServer(runtime)
+	defer sidecar.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	response, err := client.Get(sidecar.URL + "/test")
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusBadRequest ||
+		response.Header.Get("X-Request-Id") != "slow-error" || string(body) != "late body" {
+		t.Fatalf("status=%d headers=%v body=%q err=%v", response.StatusCode, response.Header, body, err)
+	}
+}
+
 func TestProxyClientCancellationDoesNotRetry(t *testing.T) {
 	var calls atomic.Int32
 	runtime := configuredTestRuntime(mustURL(t, "http://upstream.invalid"))

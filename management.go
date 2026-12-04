@@ -82,13 +82,13 @@ func managementRegistration() managementRegistrationResponse {
 			{
 				Method:      http.MethodPost,
 				Path:        managementRoutePrefix + "/test-upstream",
-				Description: "Run a minimal Anthropic Messages API connectivity test.",
+				Description: "Test connectivity to the selected model using the requested protocol.",
 			},
 		},
 		Resources: []resourceRoute{{
 			Path:        "/status",
 			Menu:        "AgentRouter 接入",
-			Description: "发现模型、测试上游并接入 Claude 提供商。",
+			Description: "发现模型并接入 Claude 或 Codex 提供商。",
 		}},
 	}
 }
@@ -140,7 +140,7 @@ func (runtime *pluginRuntime) handleManagement(raw []byte) ([]byte, error) {
 	if method == http.MethodPost && strings.HasSuffix(path, "/test-upstream") {
 		ctx, cancel := context.WithTimeout(context.Background(), upstreamRequestTimeout)
 		defer cancel()
-		result, errTest := runtime.testUpstream(ctx, request.Body)
+		result, errTest := runtime.testUpstream(ctx, request.Body, request.Headers)
 		if errTest != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{
 				"error":   "upstream_test_failed",

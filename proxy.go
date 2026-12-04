@@ -222,18 +222,13 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 
 		if response.StatusCode >= http.StatusBadRequest {
 			runtime.stats.upstreamStatusErrors.Add(1)
-			diagnostic := inspectUpstreamError(response)
-			response.Body = diagnostic.ResponseBody
+			diagnostic := upstreamErrorHeaders(response)
 			runtime.recordUpstreamStatus(diagnostic)
 			retryable := isRetryableStatus(response.StatusCode)
 			delay, willRetry := runtime.retryDelay(cfg, response.Header, attempt, maxAttempts, deadline, retryable)
-			slog.Warn("agentrouter-usagefix: upstream returned error",
-				"method", request.Method, "path", request.URL.Path, "attempt", attempt, "max_attempts", maxAttempts,
-				"elapsed", runtime.now().Sub(startedAt), "status", diagnostic.Status, "retryable", retryable,
-				"retry_delay", delay, "retry_after", diagnostic.RetryAfter, "request_id", diagnostic.RequestID,
-				"trace_id", diagnostic.TraceID, "cf_ray", diagnostic.CFRay, "content_type", diagnostic.ContentType,
-				"body_excerpt", diagnostic.BodyExcerpt)
+			elapsed := runtime.now().Sub(startedAt)
 			if willRetry {
+				logUpstreamError(request, diagnostic, "", attempt, maxAttempts, elapsed, delay, retryable)
 				_ = response.Body.Close()
 				if runtime.sleep(request.Context(), delay) != nil {
 					return
@@ -242,6 +237,11 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 				response = nil
 				continue
 			}
+			body, excerpt := captureDiagnosticBody(response.Body)
+			response.Body = body
+			defer func() {
+				logUpstreamError(request, diagnostic, redactDiagnostic(*excerpt), attempt, maxAttempts, elapsed, delay, retryable)
+			}()
 		}
 		break
 	}
@@ -267,6 +267,10 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 		writer.Header().Set("X-Accel-Buffering", "no")
 	}
 	writer.WriteHeader(response.StatusCode)
+	if response.StatusCode >= http.StatusBadRequest {
+		// The error body may stall. Give the client the status and headers first.
+		_ = http.NewResponseController(writer).Flush()
+	}
 
 	if !isSSE {
 		if _, errCopy := io.Copy(writer, response.Body); errCopy != nil {
@@ -281,6 +285,15 @@ func (runtime *pluginRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 	if errRewrite := runtime.rewriteSSE(writer, response.Body); errRewrite != nil && !errors.Is(errRewrite, context.Canceled) {
 		slog.Debug("agentrouter-usagefix: SSE stream ended", "error", errRewrite)
 	}
+}
+
+func logUpstreamError(request *http.Request, diagnostic upstreamDiagnostic, excerpt string, attempt, maxAttempts int, elapsed, delay time.Duration, retryable bool) {
+	slog.Warn("agentrouter-usagefix: upstream returned error",
+		"method", request.Method, "path", request.URL.Path, "attempt", attempt, "max_attempts", maxAttempts,
+		"elapsed", elapsed, "status", diagnostic.Status, "retryable", retryable,
+		"retry_delay", delay, "retry_after", diagnostic.RetryAfter, "request_id", diagnostic.RequestID,
+		"trace_id", diagnostic.TraceID, "cf_ray", diagnostic.CFRay, "content_type", diagnostic.ContentType,
+		"body_excerpt", excerpt)
 }
 
 var errRequestBodyTooLarge = errors.New("request body exceeds limit")
