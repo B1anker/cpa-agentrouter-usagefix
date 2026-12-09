@@ -47,16 +47,30 @@ plugins:
 
 在 CPA 管理中心打开侧边栏的 **AgentRouter 接入**：
 
-1. 选择 Claude / Anthropic 或 OpenAI 兼容协议，填写 AgentRouter 上游地址和 API Key。
-2. 点击“获取模型”，勾选需要接入 CPA 的模型。
-3. 点击“测试并写入 CPA”。插件会发送一次最多输出 1 Token 的最小测试请求。
-4. 测试通过后，Claude 协议会移除地址末尾的 `/v1`、同步插件上游并写入 `claude-api-key`；OpenAI 兼容协议会自动补齐 `/v1` 并写入 `openai-compatibility`。
+填写 AgentRouter 上游地址和 API Key，点击“获取模型”，然后勾选要接入的模型。页面会在模型旁显示按上游模型 ID 推断的协议。
 
-Claude 流量会经过 sidecar 修复 usage；OpenAI 流量直接连接规范化后的上游地址，不经过 Claude 专用的 SSE 改写逻辑。
+| 模型 | 上游协议 |
+| --- | --- |
+| GPT、DeepSeek | OpenAI Responses |
+| Gemini | Gemini GenerateContent |
+| Claude | 经本地 sidecar 转发的 Claude Messages |
+| 其他模型 | OpenAI Compatible / Chat Completions |
 
-页面通过 CPA 官方 Management API 持久化配置并触发热加载，不会直接修改配置文件。已有 Claude 提供商会被保留；相同 API Key 和 sidecar 地址的条目会更新而不是重复添加。
+页面按各自协议测试新增模型，全部通过后经 CPA v8 管理 API 一次写入。新客户端 ID 使用 `agent-router/<别名>`，已有提供商的模型 ID 继续可用。模型 ID 与已有路由冲突时会取消整批写入。重新获取目录时，以新返回的目录为准，之前手动添加的条目也会清除。
 
 如果管理中心没有记住登录密码，插件页会要求再次输入 CPA 管理密钥。上游 API Key 不会保存在插件内，也不会写入浏览器存储；最终只由 CPA 保存到正常配置中。
+
+### 管理中心的“从端点拉取”和“连通性测试”
+
+CPA 管理中心默认按所选提供商的协议直接查询上游。要让 AgentRouter Codex 提供商的“从端点拉取”复用插件目录，可为已安装的 CPA v8 管理页面加上适配：
+
+```bash
+python3 scripts/patch-management-catalog.py /path/to/cliproxyapi/static/management.html
+```
+
+脚本会先备份原页面。刷新管理中心后，未设置专用代理的 AgentRouter Codex 提供商会通过当前 CPA 连接把目录请求转给插件。管理中心更新替换该文件后，重新运行脚本即可恢复适配。
+
+AgentRouter Codex 连通性测试会直接向 `/v1/responses` 发送简短 HTTP 请求。优先使用提供商显式配置的 `User-Agent` 和 `originator`，缺少客户端请求头时使用 Codex 默认值。Claude 接入测试请求 `/v1/messages`，缺少 Claude 客户端 UA 时使用 Claude Code 的默认 UA。
 
 ## 状态接口
 
@@ -92,6 +106,8 @@ GET http://127.0.0.1:8328/_agentrouter_usagefix/healthz
 go test ./...
 VERSION=v0.1.0 ./build.sh
 ```
+
+修改内嵌页面时，先运行 `npm --prefix ui ci` 和 `npm --prefix ui run build` 更新 Go 嵌入的资源。
 
 ## 回滚
 

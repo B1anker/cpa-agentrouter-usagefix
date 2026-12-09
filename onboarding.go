@@ -17,6 +17,9 @@ const (
 	maxOnboardingBodyBytes = 64 << 10
 	maxUpstreamBodyBytes   = 2 << 20
 	upstreamRequestTimeout = 30 * time.Second
+	defaultClaudeUserAgent = "claude-cli/2.1.235 (external, cli)"
+	defaultCodexUserAgent  = "codex_exec/0.173.0"
+	defaultCodexOriginator = "codex_exec"
 )
 
 type upstreamSetupRequest struct {
@@ -24,6 +27,8 @@ type upstreamSetupRequest struct {
 	APIKey      string `json:"api_key"`
 	Model       string `json:"model,omitempty"`
 	Protocol    string `json:"protocol,omitempty"`
+	UserAgent   string `json:"user_agent,omitempty"`
+	Originator  string `json:"originator,omitempty"`
 }
 
 type discoveredModel struct {
@@ -54,6 +59,9 @@ func (runtime *pluginRuntime) discoverModels(ctx context.Context, raw []byte) (d
 		return discoverModelsResponse{}, errNewRequest
 	}
 	setProtocolHeaders(httpRequest.Header, request.APIKey, request.Protocol)
+	if request.Protocol == "gemini" {
+		setTestClientHeaders(httpRequest.Header, request, nil)
+	}
 
 	response, errDo := runtime.doOnboardingRequest(httpRequest)
 	if errDo != nil {
@@ -71,10 +79,15 @@ func (runtime *pluginRuntime) discoverModels(ctx context.Context, raw []byte) (d
 	if errParse != nil {
 		return discoverModelsResponse{}, errParse
 	}
+	if request.Protocol == "gemini" {
+		for i := range models {
+			models[i].ID = strings.TrimPrefix(models[i].ID, "models/")
+		}
+	}
 	return discoverModelsResponse{Models: models, BaseURL: upstream.String()}, nil
 }
 
-func (runtime *pluginRuntime) testUpstream(ctx context.Context, raw []byte) (testUpstreamResponse, error) {
+func (runtime *pluginRuntime) testUpstream(ctx context.Context, raw []byte, incoming http.Header) (testUpstreamResponse, error) {
 	request, upstream, errRequest := parseUpstreamSetupRequest(raw, true)
 	if errRequest != nil {
 		return testUpstreamResponse{}, errRequest
@@ -88,13 +101,39 @@ func (runtime *pluginRuntime) testUpstream(ctx context.Context, raw []byte) (tes
 			"content": "Reply with OK.",
 		}},
 	}
+	testPath := "messages"
+	switch request.Protocol {
+	case "codex":
+		testPath = "responses"
+		payloadBody = map[string]any{
+			"model":             request.Model,
+			"max_output_tokens": 128,
+			"stream":            false,
+			"input": []map[string]string{{
+				"role":    "user",
+				"content": "Reply with OK.",
+			}},
+		}
+	case "openai":
+		testPath = "chat/completions"
+		payloadBody["max_tokens"] = 128
+	case "gemini":
+		model := strings.TrimPrefix(request.Model, "models/")
+		if model == "" || strings.ContainsAny(model, "/\\:?#") {
+			return testUpstreamResponse{}, errors.New("invalid Gemini model name")
+		}
+		testPath = "models/" + model + ":generateContent"
+		payloadBody = map[string]any{
+			"contents": []map[string]any{{
+				"role":  "user",
+				"parts": []map[string]string{{"text": "Reply with only OK."}},
+			}},
+			"generationConfig": map[string]int{"maxOutputTokens": 192},
+		}
+	}
 	payload, errMarshal := json.Marshal(payloadBody)
 	if errMarshal != nil {
 		return testUpstreamResponse{}, errMarshal
-	}
-	testPath := "messages"
-	if request.Protocol == "openai" {
-		testPath = "chat/completions"
 	}
 	endpoint := protocolEndpoint(upstream, request.Protocol, testPath)
 	httpRequest, errNewRequest := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(payload))
@@ -102,6 +141,7 @@ func (runtime *pluginRuntime) testUpstream(ctx context.Context, raw []byte) (tes
 		return testUpstreamResponse{}, errNewRequest
 	}
 	setProtocolHeaders(httpRequest.Header, request.APIKey, request.Protocol)
+	setTestClientHeaders(httpRequest.Header, request, incoming)
 	httpRequest.Header.Set("Content-Type", "application/json")
 
 	startedAt := time.Now()
@@ -116,6 +156,46 @@ func (runtime *pluginRuntime) testUpstream(ctx context.Context, raw []byte) (tes
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return testUpstreamResponse{}, upstreamStatusError(response.StatusCode, body, request.APIKey)
+	}
+	if request.Protocol == "codex" {
+		var result struct {
+			Status string `json:"status"`
+			Output []struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"output"`
+		}
+		if json.Unmarshal(body, &result) != nil || result.Status != "completed" {
+			return testUpstreamResponse{}, errors.New("upstream did not return a completed Responses output")
+		}
+		found := false
+		for _, item := range result.Output {
+			for _, part := range item.Content {
+				if part.Type == "output_text" && strings.TrimSpace(part.Text) != "" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			return testUpstreamResponse{}, errors.New("upstream did not return a Responses text reply")
+		}
+	}
+	if request.Protocol == "openai" {
+		var result struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(body, &result) != nil || len(result.Choices) == 0 || strings.TrimSpace(result.Choices[0].Message.Content) == "" {
+			return testUpstreamResponse{}, errors.New("upstream did not return a Chat Completions reply")
+		}
+	}
+	if request.Protocol == "gemini" && !hasGeminiText(body) {
+		return testUpstreamResponse{}, errors.New("upstream did not return a Gemini text reply")
 	}
 	return testUpstreamResponse{
 		OK:         true,
@@ -142,8 +222,10 @@ func parseUpstreamSetupRequest(raw []byte, requireModel bool) (upstreamSetupRequ
 	if request.Protocol == "" {
 		request.Protocol = "anthropic"
 	}
-	if request.Protocol != "anthropic" && request.Protocol != "openai" {
-		return upstreamSetupRequest{}, nil, errors.New("protocol must be anthropic or openai")
+	switch request.Protocol {
+	case "anthropic", "openai", "codex", "gemini":
+	default:
+		return upstreamSetupRequest{}, nil, errors.New("protocol must be anthropic, openai, codex, or gemini")
 	}
 	if request.APIKey == "" {
 		return upstreamSetupRequest{}, nil, errors.New("api_key is required")
@@ -185,11 +267,17 @@ func setAnthropicHeaders(headers http.Header, apiKey string) {
 	headers.Set("Accept", "application/json")
 	headers.Set("X-Api-Key", apiKey)
 	headers.Set("Anthropic-Version", "2023-06-01")
-	headers.Set("User-Agent", "claude-cli/2.1.235 (external, cli)")
+	headers.Set("User-Agent", defaultClaudeUserAgent)
 }
 
 func setProtocolHeaders(headers http.Header, apiKey, protocol string) {
-	if protocol == "openai" {
+	if protocol == "gemini" {
+		headers.Set("Accept", "application/json")
+		headers.Set("X-Goog-Api-Key", apiKey)
+		headers.Set("User-Agent", "cpa-agentrouter-usagefix/"+version)
+		return
+	}
+	if protocol == "openai" || protocol == "codex" {
 		headers.Set("Accept", "application/json")
 		headers.Set("Authorization", "Bearer "+apiKey)
 		headers.Set("User-Agent", "cpa-agentrouter-usagefix/"+version)
@@ -198,9 +286,61 @@ func setProtocolHeaders(headers http.Header, apiKey, protocol string) {
 	setAnthropicHeaders(headers, apiKey)
 }
 
+func setTestClientHeaders(headers http.Header, request upstreamSetupRequest, incoming http.Header) {
+	incomingUA := literalTestHeader(incoming.Get("User-Agent"))
+	userAgent := literalTestHeader(request.UserAgent)
+	switch request.Protocol {
+	case "gemini":
+		if request.UpstreamURL == "https://agentrouter.org" {
+			headers.Set("User-Agent", defaultCodexUserAgent)
+			headers.Set("originator", defaultCodexOriginator)
+		}
+	case "openai":
+		if request.UpstreamURL == "https://agentrouter.org/v1" {
+			headers.Set("User-Agent", defaultCodexUserAgent)
+			headers.Set("originator", defaultCodexOriginator)
+		}
+	case "codex":
+		isCodex := strings.HasPrefix(incomingUA, "codex_exec/") || strings.HasPrefix(incomingUA, "codex_cli_rs/") || strings.HasPrefix(incomingUA, "codex/")
+		if userAgent == "" && isCodex {
+			userAgent = incomingUA
+		}
+		originator := literalTestHeader(request.Originator)
+		if originator == "" {
+			originator = literalTestHeader(incoming.Get("originator"))
+		}
+		if originator == "" && isCodex && userAgent == incomingUA {
+			originator, _, _ = strings.Cut(incomingUA, "/")
+		}
+		if originator == "" {
+			originator = defaultCodexOriginator
+		}
+		headers.Set("User-Agent", defaultCodexUserAgent)
+		headers.Set("originator", originator)
+	case "anthropic":
+		if userAgent == "" && strings.HasPrefix(incomingUA, "claude-cli/") {
+			userAgent = incomingUA
+		}
+	}
+	if userAgent != "" {
+		headers.Set("User-Agent", userAgent)
+	}
+}
+
+func literalTestHeader(raw string) string {
+	value := strings.TrimSpace(raw)
+	if strings.HasPrefix(value, "$") || len(value) > 1024 || strings.ContainsAny(value, "\r\n\x00") {
+		return ""
+	}
+	return value
+}
+
 func normalizeProtocolBaseURL(upstream *url.URL, protocol string) {
 	path := strings.TrimRight(upstream.Path, "/")
-	if protocol == "openai" {
+	if protocol == "gemini" {
+		path = strings.TrimSuffix(path, "/v1beta")
+	}
+	if protocol == "openai" || protocol == "codex" {
 		if !strings.HasSuffix(path, "/v1") {
 			path += "/v1"
 		}
@@ -216,13 +356,40 @@ func normalizeProtocolBaseURL(upstream *url.URL, protocol string) {
 
 func protocolEndpoint(upstream *url.URL, protocol, endpoint string) *url.URL {
 	target := *upstream
-	if protocol != "openai" {
+	switch protocol {
+	case "gemini":
+		endpoint = joinURLPath("v1beta", endpoint)
+	case "anthropic":
 		endpoint = joinURLPath("v1", endpoint)
 	}
 	target.Path = joinURLPath(upstream.Path, endpoint)
 	target.RawPath = ""
 	target.RawQuery = ""
 	return &target
+}
+
+func hasGeminiText(body []byte) bool {
+	var reply struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if json.Unmarshal(body, &reply) != nil {
+		return false
+	}
+	for _, candidate := range reply.Candidates {
+		for _, part := range candidate.Content.Parts {
+			if !part.Thought && strings.TrimSpace(part.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func readLimitedResponse(reader io.Reader) ([]byte, error) {
@@ -284,17 +451,40 @@ func parseDiscoveredModels(raw []byte) ([]discoveredModel, error) {
 }
 
 func upstreamStatusError(statusCode int, body []byte, secrets ...string) error {
-	message := strings.TrimSpace(string(body))
+	message := strings.TrimSpace(upstreamErrorMessage(body))
 	for _, secret := range secrets {
 		if secret != "" {
 			message = strings.ReplaceAll(message, secret, "[REDACTED]")
 		}
 	}
 	if len(message) > 500 {
-		message = message[:500]
+		message = strings.ToValidUTF8(message[:500], "")
 	}
 	if message == "" {
 		return fmt.Errorf("upstream returned HTTP %d", statusCode)
 	}
 	return fmt.Errorf("upstream returned HTTP %d: %s", statusCode, message)
+}
+
+func upstreamErrorMessage(body []byte) string {
+	var payload struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(body, &payload) == nil {
+		var details struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(payload.Error, &details) == nil && strings.TrimSpace(details.Message) != "" {
+			return details.Message
+		}
+		if strings.TrimSpace(payload.Message) != "" {
+			return payload.Message
+		}
+		var message string
+		if json.Unmarshal(payload.Error, &message) == nil && strings.TrimSpace(message) != "" {
+			return message
+		}
+	}
+	return string(body)
 }
